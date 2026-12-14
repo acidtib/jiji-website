@@ -91,6 +91,9 @@ on the host still uses it.
 services:
   api:
     proxy:
+      port: 3000
+      hosts:
+        - api.example.com
       healthcheck:
         path: /health
         interval: 10s
@@ -100,16 +103,23 @@ services:
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `path` | - | HTTP endpoint to check (must return 2xx) |
+| `path` | - | HTTP endpoint to check (must return 2xx; requires a valid `port` 1-65535) |
 | `interval` | `2s` | Time between checks |
 | `timeout` | `5s` | Max time to wait for a response |
 | `deploy_timeout` | `30s` | Max time to wait for the container to become healthy |
 
+`healthcheck.path` requires a valid `port` (1-65535) on the `proxy:` block or target; config validation rejects `path` without a port.
+
 ### Command health check
+
+A `cmd` health check runs inside the candidate container via `docker exec` or `podman exec` and works both on routed services and on internal `.jiji` services with no proxy route:
 
 ```yaml
 services:
   worker:
+    image: example/worker:latest
+    servers:
+      - app1
     proxy:
       healthcheck:
         cmd: "test -f /tmp/ready"   # exit 0 = healthy
@@ -119,8 +129,10 @@ services:
         deploy_timeout: 60s
 ```
 
+When you omit `port`, `hosts`, `listen_port`, and `targets`, Jiji does not register a `jiji-proxy` route or require `jiji-proxy` on the host. The `cmd` check still gates the deployment using its own `interval` and `deploy_timeout` before `.jiji` DNS advertises the new container. If the command never exits 0, the deploy fails, the candidate is removed, and the previous deployment keeps serving.
+
 If both `path` and `cmd` are set, `cmd` takes precedence; this isn't
-rejected by validation, so pick one deliberately rather than relying on
+rejected by validation (as long as `port` is set for `path`), so pick one deliberately rather than relying on
 the precedence rule.
 
 The health check always runs directly against the candidate's leased
@@ -460,7 +472,10 @@ services:
 
 Secrets are ALL_CAPS names resolved from a `.env` file in your project
 root (`.env.production` takes precedence over `.env` when
-`-e production` is used):
+`-e production` is used), or from a configured [secrets adapter](/docs/reference/configuration#external-secrets-adapters).
+ALL_CAPS resolution also applies to `build.secrets`, `build.args`,
+`builder.registry.password`, `servers.<name>.host`, SSH `keys`, `proxy.hosts`,
+and `proxy.ssl` certificate/key references:
 
 ```bash
 # .env

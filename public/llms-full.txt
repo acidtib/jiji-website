@@ -168,7 +168,10 @@ each environment configuration to bring your servers up to date.
 Target Servers need:
 
 - Linux (developed and tested on Ubuntu 24.04; other distributions may
-  work)
+  work) with glibc 2.36 or newer, for example Debian 12 or Ubuntu 24.04
+- An x86_64 or arm64 CPU. On x86_64, any 64-bit CPU works: the release
+  binaries target the baseline `x86-64` level and need no SSE4.2, AVX, or
+  BMI support
 - An SSH server
 - Docker or Podman (with root access, jiji installs a missing engine and
   upgrades Podman when the installed version is older than 5.8.4)
@@ -365,10 +368,12 @@ flowchart TB
   cli -->|"targeted SSH mutations"| mesh
 ```
 
-Everything except jiji-proxy is project-scoped. Independent projects on one
-host get different WireGuard interfaces and ports, bridges, agent units,
-state, sockets, DNS addresses, and replication ports. jiji-proxy is a shared
-host-global container attached to each project bridge that owns routes there.
+Everything except `jiji-host-agent` and `jiji-proxy` is project-scoped.
+Independent projects on one host get different WireGuard interfaces and ports,
+bridges, agent units, state, sockets, DNS addresses, and replication ports.
+`jiji-host-agent` is a single host-global systemd service that owns the shared
+`jiji-proxy` container and attaches it to each project bridge that owns routes
+there.
 
 #### Core Components
 
@@ -397,6 +402,18 @@ One root-owned process per project and server:
 WireGuard carries management and routed container-subnet traffic between
 servers. Each server owns one project container subnet. Docker or Podman
 containers use explicit leased addresses on that bridge.
+
+##### jiji-host-agent
+
+One root-owned host-global process (`jiji-host-agent.service`) per server:
+
+- owns the shared `jiji-proxy` container, its host ingress rules, and its
+  attachments to project bridges;
+- reads each project's saved `mesh.json` and `proxy-routes.json` to restore
+  missing routes and reconnect `jiji-proxy` if a project bridge is rebuilt;
+- isolates broken projects so an unreadable config or missing bridge never
+  blocks other projects on the same host;
+- reports its last reconciliation pass via `jiji-agent host-status`.
 
 ##### jiji-proxy
 
@@ -619,6 +636,9 @@ on the host still uses it.
 services:
   api:
     proxy:
+      port: 3000
+      hosts:
+        - api.example.com
       healthcheck:
         path: /health
         interval: 10s
@@ -628,16 +648,23 @@ services:
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `path` | - | HTTP endpoint to check (must return 2xx) |
+| `path` | - | HTTP endpoint to check (must return 2xx; requires a valid `port` 1-65535) |
 | `interval` | `2s` | Time between checks |
 | `timeout` | `5s` | Max time to wait for a response |
 | `deploy_timeout` | `30s` | Max time to wait for the container to become healthy |
 
+`healthcheck.path` requires a valid `port` (1-65535) on the `proxy:` block or target; config validation rejects `path` without a port.
+
 ##### Command health check
+
+A `cmd` health check runs inside the candidate container via `docker exec` or `podman exec` and works both on routed services and on internal `.jiji` services with no proxy route:
 
 ```yaml
 services:
   worker:
+    image: example/worker:latest
+    servers:
+      - app1
     proxy:
       healthcheck:
         cmd: "test -f /tmp/ready"   # exit 0 = healthy
@@ -647,8 +674,10 @@ services:
         deploy_timeout: 60s
 ```
 
+When you omit `port`, `hosts`, `listen_port`, and `targets`, Jiji does not register a `jiji-proxy` route or require `jiji-proxy` on the host. The `cmd` check still gates the deployment using its own `interval` and `deploy_timeout` before `.jiji` DNS advertises the new container. If the command never exits 0, the deploy fails, the candidate is removed, and the previous deployment keeps serving.
+
 If both `path` and `cmd` are set, `cmd` takes precedence; this isn't
-rejected by validation, so pick one deliberately rather than relying on
+rejected by validation (as long as `port` is set for `path`), so pick one deliberately rather than relying on
 the precedence rule.
 
 The health check always runs directly against the candidate's leased
@@ -988,7 +1017,10 @@ services:
 
 Secrets are ALL_CAPS names resolved from a `.env` file in your project
 root (`.env.production` takes precedence over `.env` when
-`-e production` is used):
+`-e production` is used), or from a configured [secrets adapter](/docs/reference/configuration#external-secrets-adapters).
+ALL_CAPS resolution also applies to `build.secrets`, `build.args`,
+`builder.registry.password`, `servers.<name>.host`, SSH `keys`, `proxy.hosts`,
+and `proxy.ssl` certificate/key references:
 
 ```bash
 # .env
@@ -2780,7 +2812,8 @@ With an adapter configured:
 - Every ALL_CAPS reference resolves through the adapter:
   `environment.secrets` (shared and per service), `build.secrets` and
   `build.args`, `builder.registry.password`, `servers.<name>.host`,
-  `ssh.keys` and `servers.<name>.keys`, and `proxy.ssl` `certificate_pem` /
+  `ssh.keys` and `servers.<name>.keys`, `proxy.hosts` and
+  `proxy.targets[].hosts`, and `proxy.ssl` `certificate_pem` /
   `private_key_pem`. Literal and `$(command)` values are unchanged.
 - `secrets_path` is a validation error, since it would have no effect.
   Remove one of them.
@@ -2829,14 +2862,21 @@ proxy:
 ```
 
 ```yaml
-# Multiple hostnames
+# Multiple hostnames (or ALL_CAPS secret names)
 proxy:
   port: 3000
   hosts:
     - myapp.example.com
     - www.myapp.example.com
+    - DOMAIN_APP
   ssl: true
 ```
+
+An ALL_CAPS entry in `hosts` (such as `DOMAIN_APP`) resolves one hostname from
+`.env`, the [secrets adapter](#external-secrets-adapters), or `--host-env`
+(a single hostname without a scheme, port, or path, normalized to lowercase).
+Write literal hostnames in lowercase. Run `jiji secrets print` to check that
+every host variable resolves.
 
 **Wildcard subdomains** - a `hosts` entry may be a single-label wildcard, so
 one service can catch every direct subdomain of a domain
@@ -2857,7 +2897,7 @@ certificate via `ssl: { certificate_pem, private_key_pem }` instead, or
 skip TLS for that host. See the [Proxy Reference](/docs/reference/proxy)
 for details.
 
-**HTTP health check:**
+**HTTP health check** (`path` requires a valid `port` 1-65535; validation rejects `path` without a port):
 
 ```yaml
 proxy:
@@ -2871,10 +2911,13 @@ proxy:
     deploy_timeout: 60s
 ```
 
-**Command health check** (`cmd` takes precedence if both `cmd` and `path`
-are set - not enforced as a validation error, so pick one):
+**Command health check** works with a route or without one (omit `port`, `hosts`,
+`listen_port`, and `targets` to gate an internal `.jiji` service before DNS
+advertises the candidate, without registering any proxy route). If both `cmd`
+and `path` are set, `cmd` takes precedence:
 
 ```yaml
+# With a proxy route
 proxy:
   port: 3000
   hosts:
@@ -2883,6 +2926,16 @@ proxy:
     cmd: "test -f /app/ready"   # exit 0 = healthy
     cmd_runtime: docker           # optional, defaults to builder.engine
     interval: 10s
+    timeout: 5s
+    deploy_timeout: 60s
+```
+
+```yaml
+# Without a proxy route (internal .jiji service)
+proxy:
+  healthcheck:
+    cmd: "node src/healthcheck.ts"
+    interval: 2s
     timeout: 5s
     deploy_timeout: 60s
 ```
@@ -3547,11 +3600,11 @@ mirror.
 
 ##### `jiji server upgrade`
 
-Bring `jiji-agent` and the shared `jiji-proxy` container on selected servers
-up to the versions the local `jiji` binary requires, after running
-`jiji update`. This replaces the manual sequence of re-running
-`jiji server setup`, conditionally running `jiji proxy restart`, and then
-`jiji network diagnostics`.
+Bring `jiji-host-agent`, every older project `jiji-agent`, and the shared
+`jiji-proxy` container on selected servers up to the versions the local `jiji`
+binary requires, after running `jiji update`. This replaces the manual sequence
+of re-running `jiji server setup`, conditionally running `jiji proxy restart`,
+and then `jiji network diagnostics`.
 
 ```bash
 jiji server upgrade
@@ -3564,32 +3617,50 @@ jiji server upgrade -y
 | `-y, --yes` | Skip the confirmation prompt |
 
 For each selected server, jiji reads the running `jiji-agent` version (over
-its own socket) and the running `jiji-proxy` version (`jiji-proxy version`
-inside the container), and compares both against the versions the local
+its own socket), the host-global `jiji-host-agent` status, any co-resident
+project agent units, and the running `jiji-proxy` version (`jiji-proxy version`
+inside the container), and compares them against the versions the local
 `jiji` binary was built against:
 
-- **Outdated** - the agent binary is replaced and jiji-proxy is recreated
-  with the current image.
-- **Current** - the agent's configuration, systemd unit, and membership are
-  still refreshed (this is a normal, idempotent no-op most of the time);
-  jiji-proxy's daemon configuration is refreshed without an interruption.
+- **Outdated** - `jiji-host-agent` and every older co-resident project agent on
+  the host are upgraded together in one atomic step (`host-install`), and
+  `jiji-proxy` is recreated with the current image if outdated.
+- **Current** - when `jiji-host-agent` and the project agent are already
+  current, the binary reinstall is skipped and the current project's
+  configuration, systemd unit, and membership are refreshed without restarting
+  the host agent; `jiji-proxy`'s configuration is refreshed without
+  interruption.
 - **Ahead** (a server running something newer than this `jiji` requires) -
   never touched. Jiji does not downgrade a component that's ahead of what
   the local binary asks for.
-- **Unavailable** (unreachable host, or a component that was never
-  installed) - skipped and reported; the command exits non-zero if this
-  happens anywhere.
+- **Not responding** (the host is reachable but its agent does not answer,
+  for example after a crash) - the agent binary is reinstalled, its failed
+  systemd unit is reset and started, and membership is pushed again. A
+  jiji-proxy that does not answer is skipped and reported.
+- **Unavailable** (unreachable host) - skipped and reported; the command
+  exits non-zero if this happens anywhere.
 
-Component versions are read and compared per host, so one host's outdated
-proxy never blocks another host's already-current agent from having its
-configuration refreshed. `jiji server upgrade` finishes by running
-`jiji network diagnostics` against the same selection.
+When upgrading a host, `host-install` waits for in-flight jiji commands in
+other projects whose agent is older, records any unsaved live proxy routes,
+runs the new binary against a throwaway state directory as a self-test, backs
+up each older agent's binary, unit, and state, upgrades them, and starts
+`jiji-host-agent` until `jiji-proxy` is running and every active project is
+connected. If any step fails (or a previous run was interrupted), every agent
+is restored from `/etc/jiji/host/rollback` and the host is reported as failed.
+Hosts are upgraded one at a time and `jiji server upgrade` stops at the first
+host failure.
+
+`jiji server upgrade` finishes by running `jiji network diagnostics` against
+the same selection.
 
 `-S`/`--services` is rejected: this command upgrades host-level components
 shared across every service on a host, not per-service state.
 
-Run `jiji server upgrade` again for each other environment configuration
-(`-e staging`, `-e production`, ...).
+When multiple projects share the same server, the first `jiji server upgrade`
+upgrades all co-resident project agent binaries and `jiji-host-agent` on that
+server. Run `jiji server upgrade` from other projects or environment
+configurations (`-e staging`, `-e production`, ...) to refresh their config
+and routes or upgrade any additional servers they use.
 
 ##### `jiji server exec`
 
@@ -3633,7 +3704,11 @@ jiji server teardown --volumes   # Also remove jiji-owned named volumes
 | `--volumes` | Also remove jiji-owned named volumes for this project |
 | `--dry-run` | Print the teardown plan without changing any host |
 
-`-S`/`--services` is rejected - teardown always acts on the whole project.
+`-S`/`--services` is rejected: teardown always acts on the whole project. On a
+shared host, teardown removes only the current project's agent, routes,
+containers, staging directory, and private network; `jiji-proxy` and
+`jiji-host-agent` are retained whenever another project's agent or route
+remains on the host.
 
 #### Network Management
 
@@ -4011,7 +4086,8 @@ jiji secrets print --show-values   # Reveal actual values, use with caution
 Shows `[SET]`/`[MISSING]` for every secret-shaped reference in
 configuration. `environment.secrets`, `build.secrets`,
 `builder.registry.password`, ALL_CAPS references in SSH `keys`, ALL_CAPS
-build-arg values, and proxy SSL cert references are resolved from
+build-arg values, ALL_CAPS `proxy.hosts` / `proxy.targets[].hosts` entries,
+and proxy SSL cert references are resolved from
 `.env` (or the configured secrets adapter, shown as `Secrets adapter:` in
 place of `Secrets file:`)/host-env; SSH key passphrases and `${VAR}` command interpolation are
 scanned and reported for visibility only, since Jiji uses those values as
@@ -4760,24 +4836,57 @@ configuration is identical on Docker and Podman.
 
 #### Shared Per-Host Ownership
 
-jiji-proxy is shared by every Jiji project on a host. It is the exception to
-Jiji's otherwise per-project network isolation:
+jiji-proxy is shared by every Jiji project on a host. It is owned by a single
+host-global `jiji-host-agent.service` (`jiji-agent run-host`) rather than by
+individual project agents:
 
-- There is one `jiji-proxy` container per physical host.
-- The container is attached to every project bridge that has routes on that
+- There is one `jiji-proxy` container and one `jiji-host-agent` per physical
   host.
-- Each attachment uses that project's deterministic proxy address.
-- Routes resolve backend addresses over DNS at the project's own `.jiji`
+- Project agents never recreate `jiji-proxy`, edit its ingress rules, or
+  reconcile its routes once `jiji-host-agent` is installed.
+- `jiji-host-agent` reads each project's saved `mesh.json` and
+  `proxy-routes.json`, keeps `jiji-proxy` attached to every active project
+  bridge at its deterministic proxy address, and restores any missing routes
+  after a proxy restart.
+- Routes resolve backend addresses over DNS at each project's own `.jiji`
   resolver, never a hardcoded address.
 
 Attaching a new project is additive. Jiji does not remove the proxy's existing
-project networks when it attaches another one.
+project networks when it attaches another one. If a project agent rebuilds its
+bridge, `jiji-host-agent` detects the missing attachment and reconnects
+`jiji-proxy` automatically.
 
 This shared ownership matters when restarting the proxy. `jiji proxy restart`
 recreates the container and briefly interrupts every route on each selected
-host. It also removes other projects' network attachments. Each affected
-project restores its attachment the next time it runs `jiji deploy`,
-`jiji server setup`, or `jiji proxy restart`.
+host. `jiji-host-agent` restores every project's bridge attachment and saved
+routes within a few seconds using the route lists written by `jiji server setup`
+and `jiji deploy`.
+
+##### Proxy versions on a shared host
+
+`jiji-host-agent` keeps `jiji-proxy` at the image version paired with its
+build, with two safeguards:
+
+- It never replaces a newer `jiji-proxy`. A stopped newer proxy is started, or
+  rebuilt from its own image if it cannot start.
+- If an older CLI installs a pre-v0.7.4 project agent on the same host (which
+  replaces any `jiji-proxy` that differs from its own), `jiji-host-agent` stops
+  replacing a running proxy after 3 replacements within 10 minutes, leaves the
+  running proxy alone, and reports the conflict in `jiji-agent host-status` and
+  `jiji network diagnostics` until restarted.
+
+Running `jiji server setup` or `jiji server upgrade` installs or upgrades
+`jiji-host-agent` and upgrades every older co-resident project's `jiji-agent`
+on that host in one atomic, rollback-safe step (`host-install`):
+
+```sh
+jiji server upgrade
+```
+
+`jiji server upgrade` lists every co-resident project agent on each host in the
+upgrade plan, and `jiji network diagnostics` reports inactive or outdated
+co-resident agents and how many times `jiji-proxy` was created in the last 10
+minutes.
 
 #### Service Configuration
 
@@ -4807,7 +4916,7 @@ services:
 | Field | Description |
 |---|---|
 | `port` | Port exposed by the service container |
-| `hosts` | Hostnames accepted by the route |
+| `hosts` | Hostnames accepted by the route; an ALL_CAPS entry resolves one domain from `.env`, the secrets adapter, or `--host-env` |
 | `ssl` | `false` or omitted for HTTP, `true` for TLS, or a custom certificate object |
 | `path_prefix` | Optional path prefix used to select the route |
 | `forward_headers` | `true` keeps client `X-Forwarded-*` headers and appends the connecting IP; see [Forwarded Headers](#forwarded-headers) |
@@ -5124,7 +5233,8 @@ sets itself, such as `CF-Connecting-IP`.
 
 #### Health Checks and Activation
 
-A proxy health check can use an HTTP path:
+A proxy health check can use an HTTP path (requires a valid `port` 1-65535;
+config validation rejects `path` without a port):
 
 ```yaml
 healthcheck:
@@ -5145,6 +5255,12 @@ healthcheck:
   timeout: 5s
   deploy_timeout: 60s
 ```
+
+A `cmd` health check also works on a service with no proxy route: omit `port`,
+`hosts`, `listen_port`, and `targets` under `proxy:` to gate an internal
+`.jiji` service before DNS advertises the new container. Jiji runs the command
+with its configured `interval` and `deploy_timeout` without registering a route
+or requiring `jiji-proxy` on the host.
 
 | Field | Description |
 |---|---|

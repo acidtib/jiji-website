@@ -33,10 +33,12 @@ flowchart TB
   cli -->|"targeted SSH mutations"| mesh
 ```
 
-Everything except jiji-proxy is project-scoped. Independent projects on one
-host get different WireGuard interfaces and ports, bridges, agent units,
-state, sockets, DNS addresses, and replication ports. jiji-proxy is a shared
-host-global container attached to each project bridge that owns routes there.
+Everything except `jiji-host-agent` and `jiji-proxy` is project-scoped.
+Independent projects on one host get different WireGuard interfaces and ports,
+bridges, agent units, state, sockets, DNS addresses, and replication ports.
+`jiji-host-agent` is a single host-global systemd service that owns the shared
+`jiji-proxy` container and attaches it to each project bridge that owns routes
+there.
 
 ## Core Components
 
@@ -65,6 +67,18 @@ One root-owned process per project and server:
 WireGuard carries management and routed container-subnet traffic between
 servers. Each server owns one project container subnet. Docker or Podman
 containers use explicit leased addresses on that bridge.
+
+### jiji-host-agent
+
+One root-owned host-global process (`jiji-host-agent.service`) per server:
+
+- owns the shared `jiji-proxy` container, its host ingress rules, and its
+  attachments to project bridges;
+- reads each project's saved `mesh.json` and `proxy-routes.json` to restore
+  missing routes and reconnect `jiji-proxy` if a project bridge is rebuilt;
+- isolates broken projects so an unreadable config or missing bridge never
+  blocks other projects on the same host;
+- reports its last reconciliation pass via `jiji-agent host-status`.
 
 ### jiji-proxy
 

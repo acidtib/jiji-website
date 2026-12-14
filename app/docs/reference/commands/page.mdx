@@ -234,11 +234,11 @@ mirror.
 
 ### `jiji server upgrade`
 
-Bring `jiji-agent` and the shared `jiji-proxy` container on selected servers
-up to the versions the local `jiji` binary requires, after running
-`jiji update`. This replaces the manual sequence of re-running
-`jiji server setup`, conditionally running `jiji proxy restart`, and then
-`jiji network diagnostics`.
+Bring `jiji-host-agent`, every older project `jiji-agent`, and the shared
+`jiji-proxy` container on selected servers up to the versions the local `jiji`
+binary requires, after running `jiji update`. This replaces the manual sequence
+of re-running `jiji server setup`, conditionally running `jiji proxy restart`,
+and then `jiji network diagnostics`.
 
 ```bash
 jiji server upgrade
@@ -251,15 +251,19 @@ jiji server upgrade -y
 | `-y, --yes` | Skip the confirmation prompt |
 
 For each selected server, jiji reads the running `jiji-agent` version (over
-its own socket) and the running `jiji-proxy` version (`jiji-proxy version`
-inside the container), and compares both against the versions the local
+its own socket), the host-global `jiji-host-agent` status, any co-resident
+project agent units, and the running `jiji-proxy` version (`jiji-proxy version`
+inside the container), and compares them against the versions the local
 `jiji` binary was built against:
 
-- **Outdated** - the agent binary is replaced and jiji-proxy is recreated
-  with the current image.
-- **Current** - the agent's configuration, systemd unit, and membership are
-  still refreshed (this is a normal, idempotent no-op most of the time);
-  jiji-proxy's daemon configuration is refreshed without an interruption.
+- **Outdated** - `jiji-host-agent` and every older co-resident project agent on
+  the host are upgraded together in one atomic step (`host-install`), and
+  `jiji-proxy` is recreated with the current image if outdated.
+- **Current** - when `jiji-host-agent` and the project agent are already
+  current, the binary reinstall is skipped and the current project's
+  configuration, systemd unit, and membership are refreshed without restarting
+  the host agent; `jiji-proxy`'s configuration is refreshed without
+  interruption.
 - **Ahead** (a server running something newer than this `jiji` requires) -
   never touched. Jiji does not downgrade a component that's ahead of what
   the local binary asks for.
@@ -270,23 +274,27 @@ inside the container), and compares both against the versions the local
 - **Unavailable** (unreachable host) - skipped and reported; the command
   exits non-zero if this happens anywhere.
 
-Before a new agent binary replaces the installed one, jiji runs it once on
-the host against a throwaway state directory. If that self-test fails (for
-example, the build needs a CPU feature the host lacks), the installed binary
-stays in place and the host is reported as failed. If the new agent passes
-the self-test but does not start, jiji restores the previous binary, restarts
-it, and reports the failure.
+When upgrading a host, `host-install` waits for in-flight jiji commands in
+other projects whose agent is older, records any unsaved live proxy routes,
+runs the new binary against a throwaway state directory as a self-test, backs
+up each older agent's binary, unit, and state, upgrades them, and starts
+`jiji-host-agent` until `jiji-proxy` is running and every active project is
+connected. If any step fails (or a previous run was interrupted), every agent
+is restored from `/etc/jiji/host/rollback` and the host is reported as failed.
+Hosts are upgraded one at a time and `jiji server upgrade` stops at the first
+host failure.
 
-Component versions are read and compared per host, so one host's outdated
-proxy never blocks another host's already-current agent from having its
-configuration refreshed. `jiji server upgrade` finishes by running
-`jiji network diagnostics` against the same selection.
+`jiji server upgrade` finishes by running `jiji network diagnostics` against
+the same selection.
 
 `-S`/`--services` is rejected: this command upgrades host-level components
 shared across every service on a host, not per-service state.
 
-Run `jiji server upgrade` again for each other environment configuration
-(`-e staging`, `-e production`, ...).
+When multiple projects share the same server, the first `jiji server upgrade`
+upgrades all co-resident project agent binaries and `jiji-host-agent` on that
+server. Run `jiji server upgrade` from other projects or environment
+configurations (`-e staging`, `-e production`, ...) to refresh their config
+and routes or upgrade any additional servers they use.
 
 ### `jiji server exec`
 
@@ -330,7 +338,11 @@ jiji server teardown --volumes   # Also remove jiji-owned named volumes
 | `--volumes` | Also remove jiji-owned named volumes for this project |
 | `--dry-run` | Print the teardown plan without changing any host |
 
-`-S`/`--services` is rejected - teardown always acts on the whole project.
+`-S`/`--services` is rejected: teardown always acts on the whole project. On a
+shared host, teardown removes only the current project's agent, routes,
+containers, staging directory, and private network; `jiji-proxy` and
+`jiji-host-agent` are retained whenever another project's agent or route
+remains on the host.
 
 ## Network Management
 
@@ -708,7 +720,8 @@ jiji secrets print --show-values   # Reveal actual values, use with caution
 Shows `[SET]`/`[MISSING]` for every secret-shaped reference in
 configuration. `environment.secrets`, `build.secrets`,
 `builder.registry.password`, ALL_CAPS references in SSH `keys`, ALL_CAPS
-build-arg values, and proxy SSL cert references are resolved from
+build-arg values, ALL_CAPS `proxy.hosts` / `proxy.targets[].hosts` entries,
+and proxy SSL cert references are resolved from
 `.env` (or the configured secrets adapter, shown as `Secrets adapter:` in
 place of `Secrets file:`)/host-env; SSH key passphrases and `${VAR}` command interpolation are
 scanned and reported for visibility only, since Jiji uses those values as
