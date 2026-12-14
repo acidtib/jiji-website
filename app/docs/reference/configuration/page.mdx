@@ -711,7 +711,8 @@ With an adapter configured:
 - Every ALL_CAPS reference resolves through the adapter:
   `environment.secrets` (shared and per service), `build.secrets` and
   `build.args`, `builder.registry.password`, `servers.<name>.host`,
-  `ssh.keys` and `servers.<name>.keys`, and `proxy.ssl` `certificate_pem` /
+  `ssh.keys` and `servers.<name>.keys`, `proxy.hosts` and
+  `proxy.targets[].hosts`, and `proxy.ssl` `certificate_pem` /
   `private_key_pem`. Literal and `$(command)` values are unchanged.
 - `secrets_path` is a validation error, since it would have no effect.
   Remove one of them.
@@ -760,14 +761,21 @@ proxy:
 ```
 
 ```yaml
-# Multiple hostnames
+# Multiple hostnames (or ALL_CAPS secret names)
 proxy:
   port: 3000
   hosts:
     - myapp.example.com
     - www.myapp.example.com
+    - DOMAIN_APP
   ssl: true
 ```
+
+An ALL_CAPS entry in `hosts` (such as `DOMAIN_APP`) resolves one hostname from
+`.env`, the [secrets adapter](#external-secrets-adapters), or `--host-env`
+(a single hostname without a scheme, port, or path, normalized to lowercase).
+Write literal hostnames in lowercase. Run `jiji secrets print` to check that
+every host variable resolves.
 
 **Wildcard subdomains** - a `hosts` entry may be a single-label wildcard, so
 one service can catch every direct subdomain of a domain
@@ -788,7 +796,7 @@ certificate via `ssl: { certificate_pem, private_key_pem }` instead, or
 skip TLS for that host. See the [Proxy Reference](/docs/reference/proxy)
 for details.
 
-**HTTP health check:**
+**HTTP health check** (`path` requires a valid `port` 1-65535; validation rejects `path` without a port):
 
 ```yaml
 proxy:
@@ -802,10 +810,13 @@ proxy:
     deploy_timeout: 60s
 ```
 
-**Command health check** (`cmd` takes precedence if both `cmd` and `path`
-are set - not enforced as a validation error, so pick one):
+**Command health check** works with a route or without one (omit `port`, `hosts`,
+`listen_port`, and `targets` to gate an internal `.jiji` service before DNS
+advertises the candidate, without registering any proxy route). If both `cmd`
+and `path` are set, `cmd` takes precedence:
 
 ```yaml
+# With a proxy route
 proxy:
   port: 3000
   hosts:
@@ -814,6 +825,16 @@ proxy:
     cmd: "test -f /app/ready"   # exit 0 = healthy
     cmd_runtime: docker           # optional, defaults to builder.engine
     interval: 10s
+    timeout: 5s
+    deploy_timeout: 60s
+```
+
+```yaml
+# Without a proxy route (internal .jiji service)
+proxy:
+  healthcheck:
+    cmd: "node src/healthcheck.ts"
+    interval: 2s
     timeout: 5s
     deploy_timeout: 60s
 ```

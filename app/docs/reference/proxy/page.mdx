@@ -55,57 +55,57 @@ configuration is identical on Docker and Podman.
 
 ## Shared Per-Host Ownership
 
-jiji-proxy is shared by every Jiji project on a host. It is the exception to
-Jiji's otherwise per-project network isolation:
+jiji-proxy is shared by every Jiji project on a host. It is owned by a single
+host-global `jiji-host-agent.service` (`jiji-agent run-host`) rather than by
+individual project agents:
 
-- There is one `jiji-proxy` container per physical host.
-- The container is attached to every project bridge that has routes on that
+- There is one `jiji-proxy` container and one `jiji-host-agent` per physical
   host.
-- Each attachment uses that project's deterministic proxy address.
-- Routes resolve backend addresses over DNS at the project's own `.jiji`
+- Project agents never recreate `jiji-proxy`, edit its ingress rules, or
+  reconcile its routes once `jiji-host-agent` is installed.
+- `jiji-host-agent` reads each project's saved `mesh.json` and
+  `proxy-routes.json`, keeps `jiji-proxy` attached to every active project
+  bridge at its deterministic proxy address, and restores any missing routes
+  after a proxy restart.
+- Routes resolve backend addresses over DNS at each project's own `.jiji`
   resolver, never a hardcoded address.
 
 Attaching a new project is additive. Jiji does not remove the proxy's existing
-project networks when it attaches another one.
+project networks when it attaches another one. If a project agent rebuilds its
+bridge, `jiji-host-agent` detects the missing attachment and reconnects
+`jiji-proxy` automatically.
 
 This shared ownership matters when restarting the proxy. `jiji proxy restart`
 recreates the container and briefly interrupts every route on each selected
-host. It also removes other projects' network attachments. Each affected
-project restores its attachment the next time it runs `jiji deploy`,
-`jiji server setup`, or `jiji proxy restart`.
+host. `jiji-host-agent` restores every project's bridge attachment and saved
+routes within a few seconds using the route lists written by `jiji server setup`
+and `jiji deploy`.
 
 ### Proxy versions on a shared host
 
-Each project's jiji-agent keeps jiji-proxy at the version its own `jiji`
-release requires. From jiji-agent v0.7.4, an agent never replaces a newer
-jiji-proxy, so on a host where every project runs v0.7.4 or later, the newest
-proxy wins and stays.
+`jiji-host-agent` keeps `jiji-proxy` at the image version paired with its
+build, with two safeguards:
 
-Agents older than v0.7.4 replace any jiji-proxy that differs from their own.
-Next to a newer project, the two agents swap the container back and forth, and
-every swap drops every route on the host. To avoid it, upgrade the older
-project first:
+- It never replaces a newer `jiji-proxy`. A stopped newer proxy is started, or
+  rebuilt from its own image if it cannot start.
+- If an older CLI installs a pre-v0.7.4 project agent on the same host (which
+  replaces any `jiji-proxy` that differs from its own), `jiji-host-agent` stops
+  replacing a running proxy after 3 replacements within 10 minutes, leaves the
+  running proxy alone, and reports the conflict in `jiji-agent host-status` and
+  `jiji network diagnostics` until restarted.
+
+Running `jiji server setup` or `jiji server upgrade` installs or upgrades
+`jiji-host-agent` and upgrades every older co-resident project's `jiji-agent`
+on that host in one atomic, rollback-safe step (`host-install`):
 
 ```sh
-cd path/to/older-project
 jiji server upgrade
 ```
 
-`jiji server upgrade` lists every other project's agent on each host and warns
-about agents older than v0.7.4, agents that are not running (often left behind
-by a project that no longer uses the host), and agents older than your `jiji`.
-When an older agent shares a host you are about to upgrade, it asks for
-confirmation and defaults to no. `jiji network diagnostics` shows the same
-warnings and how many times jiji-proxy was created in the last 10 minutes.
-
-If a swap loop starts anyway, the newer agent stops after it has replaced a
-running jiji-proxy 3 times within 10 minutes. It leaves the running proxy
-alone and reports the conflict in `jiji network diagnostics` until the agent
-restarts; `jiji server upgrade` restarts it.
-
-After jiji-proxy is recreated for any reason, each project's agent puts back
-its own routes within a few seconds, using the route list saved by the last
-`jiji server setup` or `jiji deploy`.
+`jiji server upgrade` lists every co-resident project agent on each host in the
+upgrade plan, and `jiji network diagnostics` reports inactive or outdated
+co-resident agents and how many times `jiji-proxy` was created in the last 10
+minutes.
 
 ## Service Configuration
 
@@ -135,7 +135,7 @@ services:
 | Field | Description |
 |---|---|
 | `port` | Port exposed by the service container |
-| `hosts` | Hostnames accepted by the route |
+| `hosts` | Hostnames accepted by the route; an ALL_CAPS entry resolves one domain from `.env`, the secrets adapter, or `--host-env` |
 | `ssl` | `false` or omitted for HTTP, `true` for TLS, or a custom certificate object |
 | `path_prefix` | Optional path prefix used to select the route |
 | `forward_headers` | `true` keeps client `X-Forwarded-*` headers and appends the connecting IP; see [Forwarded Headers](#forwarded-headers) |
@@ -452,7 +452,8 @@ sets itself, such as `CF-Connecting-IP`.
 
 ## Health Checks and Activation
 
-A proxy health check can use an HTTP path:
+A proxy health check can use an HTTP path (requires a valid `port` 1-65535;
+config validation rejects `path` without a port):
 
 ```yaml
 healthcheck:
@@ -473,6 +474,12 @@ healthcheck:
   timeout: 5s
   deploy_timeout: 60s
 ```
+
+A `cmd` health check also works on a service with no proxy route: omit `port`,
+`hosts`, `listen_port`, and `targets` under `proxy:` to gate an internal
+`.jiji` service before DNS advertises the new container. Jiji runs the command
+with its configured `interval` and `deploy_timeout` without registering a route
+or requiring `jiji-proxy` on the host.
 
 | Field | Description |
 |---|---|
